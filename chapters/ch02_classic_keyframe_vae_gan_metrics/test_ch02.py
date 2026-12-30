@@ -1,4 +1,4 @@
-"""Tests for Ch02: Keyframe Redundancy, VAE/KL, GAN Diversity, WER/CER."""
+"""Tests for Ch02: Keyframe Redundancy, VAE/GAN, GPU Cost Calc, CIDEr & WER/CER."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[1]
 
 
 def _load(name: str, filename: str):
@@ -31,5 +32,7 @@ def test_ch02_expert():
     assert res["keyframe_redundancy"]["redundancy_ratio"] > 0.7
     assert res["vae_sample_finite"] is True
     assert res["mode_collapse_detected"] is True
+    assert res["gpu_cost_comparison"]["savings_pct"] > 50.0
     assert 0.0 < res["speech_metrics"]["wer"] < 0.5
     assert 0.0 < res["speech_metrics"]["cer"] < 0.5
+    assert (REPO_ROOT / "data/outputs/ch02_gen_metrics.json").is_file()

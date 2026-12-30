@@ -1,4 +1,4 @@
-"""Tests for Ch03: CLIP/SigLIP, AnyRes VLM Projector, ColPali MaxSim RAG."""
+"""Tests for Ch03: CLIP/SigLIP, AnyRes VLM Projector, ColPali MaxSim RAG & PIL grid."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[1]
 
 
 def _load(name: str, filename: str):
@@ -32,3 +33,4 @@ def test_ch03_expert():
     assert res["anyres_tile_count"] == 2
     assert res["projector_output_shape"] == [2, 16]
     assert res["colpali_beats_ocr"] is True
+    assert (REPO_ROOT / "data/outputs/ch03_anyres_colpali.png").is_file()

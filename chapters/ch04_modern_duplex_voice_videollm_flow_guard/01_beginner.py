@@ -1,40 +1,29 @@
-"""Beginner: Energy VAD & Full-Duplex Barge-in State Machine."""
+"""Beginner demo: Minimal full-duplex Barge-in state machine."""
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
 from typing import Any
 
-import numpy as np
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 from shared.env_config import print_report, seed_everything
 
 
-def detect_speech_energy(frame: np.ndarray, threshold: float = 0.05) -> bool:
-    rms = float(np.sqrt(np.mean(frame ** 2)))
-    return rms > threshold
-
-
 def run_beginner() -> dict[str, Any]:
     seed_everything(42)
-    state = "TTS_SPEAKING"
-    silence_frame = np.zeros(160, dtype=np.float32)
-    speech_frame = np.full(160, 0.2, dtype=np.float32)
-
-    events = []
-    for idx, frame in enumerate([silence_frame, silence_frame, speech_frame]):
-        is_speech = detect_speech_energy(frame)
-        if state == "TTS_SPEAKING" and is_speech:
-            state = "BARGE_IN_INTERRUPTED"
-            events.append(f"frame_{idx}:interrupt_tts")
-        else:
-            events.append(f"frame_{idx}:continue")
-
+    state = "ASSISTANT_SPEAKING"
+    user_energy_db = -18.0  # loud speech interrupts assistant
+    if state == "ASSISTANT_SPEAKING" and user_energy_db > -30.0:
+        state = "BARGE_IN_INTERRUPTED"
     return {
-        "chapter": "ch04_beginner",
+        "user_energy_db": user_energy_db,
         "final_state": state,
-        "events": events,
     }
 
 
 if __name__ == "__main__":
-    print_report("Ch04 Beginner - VAD Barge-in", run_beginner())
+    print_report("ch04_beginner", run_beginner())

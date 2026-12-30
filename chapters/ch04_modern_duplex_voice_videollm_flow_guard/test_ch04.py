@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[1]
 
 
 def _load(name: str, filename: str):
@@ -34,3 +35,4 @@ def test_ch04_expert():
     assert 0.0 < res["grounding_iou"] < 1.0
     assert res["hallucination_guard"]["modality_conflict_detected"] is True
     assert res["hallucination_guard"]["guardrail_action"] == "abstain_or_flag"
+    assert (REPO_ROOT / "data/outputs/ch04_multimodal_guard.json").is_file()

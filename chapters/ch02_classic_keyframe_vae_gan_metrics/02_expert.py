@@ -1,59 +1,25 @@
-"""Expert: Uniform Keyframe Redundancy, VAE/KL, GAN Mode Collapse, n-gram & DP WER/CER."""
+"""Expert demo: Keyframe redundancy, VAE/GAN mode collapse, GPU cost calculator, BLEU/CIDEr-TFIDF & WER/CER."""
 
 from __future__ import annotations
 
+import math
+import sys
 from collections import Counter
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from shared.env_config import print_report, seed_everything
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from shared.env_config import measure_latency, print_report, seed_everything
+from shared.lecture_data import load_caption_asr_eval, load_video_keyframes, save_output_json
 
 
-def analyze_uniform_keyframe_redundancy(diff_threshold: float = 0.02) -> dict[str, Any]:
-    rng = np.random.default_rng(42)
-    # 12 synthetic frames: mostly static scene with 2 scene cuts
-    base_a = rng.uniform(0.2, 0.3, size=(16, 16))
-    base_b = rng.uniform(0.7, 0.8, size=(16, 16))
-    frames = [base_a + rng.normal(scale=0.002, size=(16, 16)) for _ in range(6)]
-    frames += [base_b + rng.normal(scale=0.002, size=(16, 16)) for _ in range(6)]
-    redundant = 0
-    for i in range(1, len(frames)):
-        mad = float(np.mean(np.abs(frames[i] - frames[i - 1])))
-        if mad < diff_threshold:
-            redundant += 1
-    return {
-        "total_uniform_frames": len(frames),
-        "redundant_frames": redundant,
-        "redundancy_ratio": round(redundant / max(len(frames) - 1, 1), 4),
-    }
-
-
-def gan_diversity_score(samples: np.ndarray) -> float:
-    """Mean pairwise Euclidean distance normalized by sample norm."""
-    n = samples.shape[0]
-    if n < 2:
-        return 0.0
-    dists = []
-    for i in range(n):
-        for j in range(i + 1, n):
-            dists.append(float(np.linalg.norm(samples[i] - samples[j])))
-    return round(float(np.mean(dists)), 4)
-
-
-def ngram_precision(reference: str, hypothesis: str, n: int = 2) -> float:
-    ref_tok = reference.lower().split()
-    hyp_tok = hypothesis.lower().split()
-    if len(hyp_tok) < n or len(ref_tok) < n:
-        return 0.0
-    ref_ngrams = Counter(tuple(ref_tok[i : i + n]) for i in range(len(ref_tok) - n + 1))
-    hyp_ngrams = Counter(tuple(hyp_tok[i : i + n]) for i in range(len(hyp_tok) - n + 1))
-    overlap = sum((hyp_ngrams & ref_ngrams).values())
-    return round(overlap / max(sum(hyp_ngrams.values()), 1), 4)
-
-
-def levenshtein_distance(seq_a: list[str], seq_b: list[str]) -> int:
-    m, n = len(seq_a), len(seq_b)
+def _edit_distance(a: list[str] | str, b: list[str] | str) -> int:
+    m, n = len(a), len(b)
     dp = [[0] * (n + 1) for _ in range(m + 1)]
     for i in range(m + 1):
         dp[i][0] = i
@@ -61,54 +27,85 @@ def levenshtein_distance(seq_a: list[str], seq_b: list[str]) -> int:
         dp[0][j] = j
     for i in range(1, m + 1):
         for j in range(1, n + 1):
-            cost = 0 if seq_a[i - 1] == seq_b[j - 1] else 1
+            cost = 0 if a[i - 1] == b[j - 1] else 1
             dp[i][j] = min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost)
     return dp[m][n]
 
 
-def wer_cer(reference: str, hypothesis: str) -> dict[str, float]:
-    ref_w, hyp_w = reference.lower().split(), hypothesis.lower().split()
-    ref_c, hyp_c = list(reference.lower()), list(hypothesis.lower())
-    wer = levenshtein_distance(ref_w, hyp_w) / max(len(ref_w), 1)
-    cer = levenshtein_distance(ref_c, hyp_c) / max(len(ref_c), 1)
+def compute_wer_cer(ref: str, hyp: str) -> dict[str, float]:
+    rw, hw = ref.split(), hyp.split()
+    wer = _edit_distance(rw, hw) / max(len(rw), 1)
+    rc, hc = ref.replace(" ", ""), hyp.replace(" ", "")
+    cer = _edit_distance(rc, hc) / max(len(rc), 1)
     return {"wer": round(wer, 4), "cer": round(cer, 4)}
+
+
+def compute_cider_tfidf(ref: str, hyp: str) -> float:
+    rt, ht = Counter(ref.split()), Counter(hyp.split())
+    vocab = set(rt) | set(ht)
+    dot = sum(rt[w] * ht[w] for w in vocab)
+    nr = math.sqrt(sum(v * v for v in rt.values()))
+    nh = math.sqrt(sum(v * v for v in ht.values()))
+    return round(dot / max(nr * nh, 1e-9), 4)
+
+
+def gpu_cost_calculator(num_modalities: int = 4, gpu_hour_usd: float = 2.5) -> dict[str, Any]:
+    """Compare separate full retraining per modality pair vs shared projector architecture."""
+    separate_pairs = num_modalities * (num_modalities - 1) // 2
+    separate_gpu_hours = separate_pairs * 120.0
+    shared_projector_gpu_hours = num_modalities * 18.0 + 40.0
+    savings_pct = (1.0 - shared_projector_gpu_hours / separate_gpu_hours) * 100.0
+    return {
+        "num_modalities": num_modalities,
+        "separate_retrain_cost_usd": round(separate_gpu_hours * gpu_hour_usd, 2),
+        "shared_projector_cost_usd": round(shared_projector_gpu_hours * gpu_hour_usd, 2),
+        "savings_pct": round(savings_pct, 2),
+    }
 
 
 def run_expert() -> dict[str, Any]:
     seed_everything(42)
     rng = np.random.default_rng(42)
+    frames, _ = load_video_keyframes()
+    eval_data = load_caption_asr_eval()
 
-    kf_report = analyze_uniform_keyframe_redundancy()
+    with measure_latency("ch02_gen_metrics") as timer:
+        sims = [float(frames[i] @ frames[i + 1]) for i in range(len(frames) - 1)]
+        redundant = sum(1 for s in sims if s > 0.95)
+        redundancy_ratio = round(redundant / max(len(sims), 1), 4)
 
-    # VAE reparameterization & KL divergence
-    mu = np.array([[0.5, -0.3, 0.1, 0.0]], dtype=np.float32)
-    logvar = np.array([[0.1, -0.2, 0.0, 0.2]], dtype=np.float32)
-    z = mu + np.exp(0.5 * logvar) * rng.normal(size=mu.shape).astype(np.float32)
-    kl = float(-0.5 * np.sum(1.0 + logvar - mu ** 2 - np.exp(logvar)))
+        # VAE reparameterization
+        mu = np.zeros(8)
+        logvar = np.full(8, -0.2)
+        z = mu + np.exp(0.5 * logvar) * rng.normal(size=8)
 
-    # GAN diversity: healthy vs mode collapse
-    healthy_samples = rng.normal(scale=1.0, size=(12, 8))
-    collapsed_samples = np.repeat(rng.normal(size=(1, 8)), 12, axis=0) + rng.normal(scale=0.02, size=(12, 8))
-    div_healthy = gan_diversity_score(healthy_samples)
-    div_collapsed = gan_diversity_score(collapsed_samples)
+        # GAN mode collapse check (low pairwise diversity)
+        collapsed = np.tile(rng.normal(size=(1, 8)), (16, 1)) + rng.normal(scale=0.01, size=(16, 8))
+        mode_std = float(np.mean(np.std(collapsed, axis=0)))
+        mode_collapse_detected = mode_std < 0.05
 
-    ref = "the quick brown fox jumps over the lazy dog"
-    hyp = "the quick brown fox leaps over the lazy cat"
-    bi_prec = ngram_precision(ref, hyp, n=2)
-    err = wer_cer(ref, hyp)
+        speech_metrics = compute_wer_cer(eval_data["asr_reference"], eval_data["asr_hypothesis"])
+        cider_score = compute_cider_tfidf(eval_data["caption_reference"], eval_data["caption_hypothesis"])
+        cost_report = gpu_cost_calculator(num_modalities=4, gpu_hour_usd=2.5)
 
-    return {
-        "chapter": "ch02_expert",
-        "keyframe_redundancy": kf_report,
+    result = {
+        "keyframe_redundancy": {
+            "num_frames": int(frames.shape[0]),
+            "redundant_pairs": redundant,
+            "redundancy_ratio": redundancy_ratio,
+        },
         "vae_sample_finite": bool(np.isfinite(z).all()),
-        "vae_kl_loss": round(kl, 4),
-        "gan_diversity_healthy": div_healthy,
-        "gan_diversity_collapsed": div_collapsed,
-        "mode_collapse_detected": div_collapsed < div_healthy * 0.1,
-        "bigram_precision": bi_prec,
-        "speech_metrics": err,
+        "mode_collapse_std": round(mode_std, 4),
+        "mode_collapse_detected": mode_collapse_detected,
+        "speech_metrics": speech_metrics,
+        "cider_tfidf": cider_score,
+        "gpu_cost_comparison": cost_report,
+        "elapsed_ms": timer["ms"],
     }
+    out_path = save_output_json("ch02_gen_metrics.json", result)
+    result["output_file"] = str(out_path.relative_to(_REPO_ROOT))
+    return result
 
 
 if __name__ == "__main__":
-    print_report("Ch02 Expert - Keyframe, VAE, GAN & WER/CER", run_expert())
+    print_report("ch02_expert", run_expert())

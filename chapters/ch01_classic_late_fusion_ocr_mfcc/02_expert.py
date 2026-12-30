@@ -1,143 +1,125 @@
-"""Expert: Late Fusion, SVD-based CCA, OCR Structure Loss Demo, STFT/MFCC & Half-Duplex."""
+"""Expert demo: CCA, CNN-RNN captioning & early VQA pipeline, OCR layout loss, real .wav STFT/MFCC & half-duplex latency."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import sys
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 from scipy.fft import dct
 
-from shared.env_config import print_report, seed_everything
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from shared.env_config import measure_latency, print_report, seed_everything
+from shared.lecture_data import load_layout_cells, load_voice_wav, save_output_json
 
 
-@dataclass(frozen=True)
-class OCRCell:
-    row: int
-    col: int
-    text: str
-
-
-def svd_cca_top_corr(x: np.ndarray, y: np.ndarray, eps: float = 1e-6) -> dict[str, float]:
-    """Compute top canonical correlation using whitened cross-covariance SVD."""
+def svd_cca(x: np.ndarray, y: np.ndarray) -> dict[str, float]:
     xc = x - x.mean(axis=0, keepdims=True)
     yc = y - y.mean(axis=0, keepdims=True)
-    n = xc.shape[0]
-    cxx = (xc.T @ xc) / max(n - 1, 1) + eps * np.eye(xc.shape[1])
-    cyy = (yc.T @ yc) / max(n - 1, 1) + eps * np.eye(yc.shape[1])
-    cxy = (xc.T @ yc) / max(n - 1, 1)
-
-    ex, vx = np.linalg.eigh(cxx)
-    ey, vy = np.linalg.eigh(cyy)
-    cxx_inv_sqrt = vx @ np.diag(1.0 / np.sqrt(np.maximum(ex, eps))) @ vx.T
-    cyy_inv_sqrt = vy @ np.diag(1.0 / np.sqrt(np.maximum(ey, eps))) @ vy.T
-    m = cxx_inv_sqrt @ cxy @ cyy_inv_sqrt
-    svals = np.linalg.svd(m, compute_uv=False)
-    return {
-        "top1_canonical_corr": round(float(np.clip(svals[0], 0.0, 1.0)), 4),
-        "mean_canonical_corr": round(float(np.clip(np.mean(svals[: min(2, len(svals))]), 0.0, 1.0)), 4),
-    }
+    cxx = (xc.T @ xc) / len(x) + 1e-4 * np.eye(x.shape[1])
+    cyy = (yc.T @ yc) / len(y) + 1e-4 * np.eye(y.shape[1])
+    cxy = (xc.T @ yc) / len(x)
+    ux, sx, _ = np.linalg.svd(cxx)
+    uy, sy, _ = np.linalg.svd(cyy)
+    ix = ux @ np.diag(1.0 / np.sqrt(sx)) @ ux.T
+    iy = uy @ np.diag(1.0 / np.sqrt(sy)) @ uy.T
+    _, s, _ = np.linalg.svd(ix @ cxy @ iy)
+    return {"top1_canonical_corr": round(float(np.clip(s[0], 0.0, 1.0)), 4)}
 
 
-def demo_naive_ocr_serialization_loss() -> dict[str, Any]:
-    """Show how column-major/unstructured OCR text loses (header, value) alignment."""
-    cells = [
-        OCRCell(0, 0, "Quarter"), OCRCell(0, 1, "Q1"), OCRCell(0, 2, "Q2"),
-        OCRCell(1, 0, "Revenue"), OCRCell(1, 1, "120M"), OCRCell(1, 2, "155M"),
-    ]
-    # Naive column-scan serialization breaks row-level key-value binding
-    naive_flat = " ".join(c.text for c in sorted(cells, key=lambda c: (c.col, c.row)))
-    structured = {f"{cells[0].text}={r_label}": val for r_label, val in [("Q1", "120M"), ("Q2", "155M")]}
-    return {
-        "naive_ocr_stream": naive_flat,
-        "structured_pairs": structured,
-        "row_binding_preserved_in_naive": "Q1 120M" in naive_flat and "Revenue 120M" in naive_flat,
-    }
+def cnn_rnn_caption_and_vqa_demo(rng: np.random.Generator) -> dict[str, Any]:
+    """Minimal classic CNN-feature -> GRU-style step captioning & early bilinear VQA."""
+    vocab = ["<BOS>", "pressure", "gauge", "high", "alert", "<EOS>"]
+    img_feat = rng.normal(size=(8,))
+    # Greedy decoding loop (simulated hidden state update h_t = tanh(W_h h_{t-1} + W_v v))
+    w_h = rng.normal(scale=0.2, size=(8, 8))
+    w_out = rng.normal(scale=0.5, size=(8, len(vocab)))
+    h = np.tanh(img_feat)
+    tokens = ["<BOS>"]
+    for _ in range(4):
+        h = np.tanh(w_h @ h + 0.5 * img_feat)
+        logits = h @ w_out
+        idx = int(np.argmax(logits))
+        tok = vocab[idx]
+        tokens.append(tok)
+        if tok == "<EOS>":
+            break
+    # Early VQA: elementwise product (Hadamard fusion) of visual & question embeddings
+    q_feat = rng.normal(size=(8,))
+    joint = img_feat * q_feat
+    vqa_answer = "YES" if float(np.sum(joint)) > 0 else "NO"
+    return {"caption_tokens": tokens, "vqa_joint_dim": int(joint.shape[0]), "vqa_answer": vqa_answer}
 
 
-def compute_mfcc(
-    signal: np.ndarray,
-    sr: int = 16000,
-    frame_len: int = 400,
-    hop_len: int = 160,
-    n_fft: int = 512,
-    n_mels: int = 26,
-    n_mfcc: int = 13,
-) -> np.ndarray:
-    num_frames = max(1 + (len(signal) - frame_len) // hop_len, 1)
-    window = np.hanning(frame_len).astype(np.float32)
-    frames = np.zeros((num_frames, frame_len), dtype=np.float32)
-    for i in range(num_frames):
-        start = i * hop_len
-        seg = signal[start : start + frame_len]
-        frames[i, : len(seg)] = seg
-    windowed = frames * window
-    mag = np.abs(np.fft.rfft(windowed, n=n_fft))
-    power = (mag ** 2) / n_fft
-
-    def hz_to_mel(hz: np.ndarray) -> np.ndarray:
-        return 2595.0 * np.log10(1.0 + hz / 700.0)
-
-    def mel_to_hz(mel: np.ndarray) -> np.ndarray:
-        return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
-
-    mel_points = np.linspace(hz_to_mel(np.array([0.0]))[0], hz_to_mel(np.array([sr / 2.0]))[0], n_mels + 2)
-    hz_points = mel_to_hz(mel_points)
-    bins = np.floor((n_fft + 1) * hz_points / sr).astype(int)
-    fbank = np.zeros((n_mels, n_fft // 2 + 1), dtype=np.float32)
+def extract_mfcc_from_wav(sr: int, samples: np.ndarray, n_mfcc: int = 13) -> np.ndarray:
+    """Compute STFT -> Mel-like triangular filterbank -> log -> DCT-II MFCC."""
+    frame_len = int(0.025 * sr)  # 400 samples @ 16kHz
+    hop = int(0.010 * sr)        # 160 samples
+    win = np.hanning(frame_len)
+    frames = []
+    for start in range(0, len(samples) - frame_len, hop):
+        frames.append(samples[start : start + frame_len] * win)
+    frame_mat = np.stack(frames)
+    mag = np.abs(np.fft.rfft(frame_mat, n=512)) ** 2
+    n_bins = mag.shape[1]
+    n_mels = 26
+    edges = np.linspace(0, n_bins - 1, n_mels + 2).astype(int)
+    fb = np.zeros((n_mels, n_bins), dtype=np.float64)
     for m in range(1, n_mels + 1):
-        left, center, right = bins[m - 1], bins[m], bins[m + 1]
-        for k in range(left, center):
-            fbank[m - 1, k] = (k - left) / max(center - left, 1)
-        for k in range(center, right):
-            fbank[m - 1, k] = (right - k) / max(right - center, 1)
-
-    mel_spec = np.dot(power, fbank.T)
-    log_mel = np.log(np.maximum(mel_spec, 1e-10))
-    mfcc = dct(log_mel, type=2, axis=1, norm="ortho")[:, :n_mfcc]
-    return mfcc.astype(np.float32)
+        lo, mid, hi = edges[m - 1], max(edges[m], edges[m - 1] + 1), max(edges[m + 1], edges[m] + 2)
+        hi = min(hi, n_bins - 1)
+        for k in range(lo, mid):
+            fb[m - 1, k] = (k - lo) / max(mid - lo, 1)
+        for k in range(mid, hi):
+            fb[m - 1, k] = (hi - k) / max(hi - mid, 1)
+    mel_energy = np.log(np.maximum(mag @ fb.T, 1e-10))
+    return dct(mel_energy, type=2, axis=1, norm="ortho")[:, :n_mfcc]
 
 
 def run_expert() -> dict[str, Any]:
     seed_everything(42)
     rng = np.random.default_rng(42)
+    layout = load_layout_cells()
+    sr, samples = load_voice_wav()
 
-    # Late fusion across 3 classes
-    p_vis = np.array([0.65, 0.25, 0.10], dtype=np.float32)
-    p_txt = np.array([0.35, 0.55, 0.10], dtype=np.float32)
-    fused = 0.55 * p_vis + 0.45 * p_txt
+    with measure_latency("ch01_mfcc_fusion") as timer:
+        z = rng.normal(size=(120, 4))
+        x = z + rng.normal(scale=0.1, size=(120, 4))
+        y = z @ rng.normal(size=(4, 4)) + rng.normal(scale=0.1, size=(120, 4))
+        cca_metrics = svd_cca(x, y)
 
-    # SVD-based CCA on correlated synthetic modalities
-    z = rng.normal(size=(120, 4))
-    x = z @ rng.normal(size=(4, 6)) + 0.1 * rng.normal(size=(120, 6))
-    y = z @ rng.normal(size=(4, 6)) + 0.1 * rng.normal(size=(120, 6))
-    cca_metrics = svd_cca_top_corr(x, y)
+        classic_seq = cnn_rnn_caption_and_vqa_demo(rng)
 
-    # OCR serialization loss demo
-    ocr_report = demo_naive_ocr_serialization_loss()
+        naive = layout["ocr_naive_stream"]
+        row_binding_preserved = naive[:3] == ["UNIT", "VAL", "OK"] and naive[3:6] == ["P-01", "85 bar", "NO"]
+        ocr_loss_report = {
+            "naive_stream_preview": naive[:6],
+            "row_binding_preserved_in_naive": row_binding_preserved,
+            "structured_table_rows": len(layout["table_rows"]),
+        }
 
-    # Audio STFT -> Mel -> MFCC on 0.5s 440Hz + 880Hz synthetic sine wave
-    sr = 16000
-    t = np.linspace(0, 0.5, sr // 2, endpoint=False, dtype=np.float32)
-    wav = 0.6 * np.sin(2 * np.pi * 440.0 * t) + 0.3 * np.sin(2 * np.pi * 880.0 * t)
-    mfcc = compute_mfcc(wav, sr=sr, n_mels=26, n_mfcc=13)
+        mfcc = extract_mfcc_from_wav(sr, samples, n_mfcc=13)
+        half_duplex_total_ms = 350.0 + 620.0 + 540.0
 
-    # Half-duplex latency breakdown
-    stages = {"stt_ms": 340.0, "llm_ms": 720.0, "tts_ms": 450.0}
-    total_ms = round(sum(stages.values()), 2)
-
-    return {
-        "chapter": "ch01_expert",
-        "late_fusion_probs": [round(float(v), 4) for v in fused],
-        "late_fusion_pred": int(np.argmax(fused)),
+    result = {
         "cca_metrics": cca_metrics,
-        "ocr_loss_report": ocr_report,
+        "cnn_rnn_vqa": classic_seq,
+        "ocr_loss_report": ocr_loss_report,
+        "wav_sample_rate": sr,
+        "wav_num_samples": int(len(samples)),
         "mfcc_shape": list(mfcc.shape),
         "mfcc_finite": bool(np.isfinite(mfcc).all()),
-        "half_duplex_stages_ms": stages,
-        "half_duplex_total_ms": total_ms,
+        "half_duplex_total_ms": half_duplex_total_ms,
+        "elapsed_ms": timer["ms"],
     }
+    out_path = save_output_json("ch01_mfcc_fusion.json", result)
+    result["output_file"] = str(out_path.relative_to(_REPO_ROOT))
+    return result
 
 
 if __name__ == "__main__":
-    print_report("Ch01 Expert - CCA, OCR Loss, MFCC & Half-Duplex", run_expert())
+    print_report("ch01_expert", run_expert())

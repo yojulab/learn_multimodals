@@ -1,44 +1,36 @@
-"""Beginner: CLIP Symmetric Cross-Entropy (InfoNCE) & Zero-Shot Matching."""
+"""Beginner demo: Image-text cosine similarity alignment check."""
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 from shared.env_config import print_report, seed_everything
-
-
-def _l2_normalize(x: np.ndarray) -> np.ndarray:
-    return x / (np.linalg.norm(x, axis=-1, keepdims=True) + 1e-12)
-
-
-def clip_infonce_loss(img_emb: np.ndarray, txt_emb: np.ndarray, temperature: float = 0.2) -> float:
-    logits = (_l2_normalize(img_emb) @ _l2_normalize(txt_emb).T) / temperature
-    # Stable log-softmax along rows (img->txt) and cols (txt->img)
-    def ce(mat: np.ndarray) -> float:
-        shifted = mat - np.max(mat, axis=1, keepdims=True)
-        log_probs = shifted - np.log(np.sum(np.exp(shifted), axis=1, keepdims=True))
-        return float(-np.mean(np.diag(log_probs)))
-
-    return round(0.5 * (ce(logits) + ce(logits.T)), 4)
 
 
 def run_beginner() -> dict[str, Any]:
     seed_everything(42)
     rng = np.random.default_rng(42)
-    base = rng.normal(size=(4, 16)).astype(np.float32)
-    img_emb = base + 0.05 * rng.normal(size=(4, 16)).astype(np.float32)
-    txt_emb = base + 0.05 * rng.normal(size=(4, 16)).astype(np.float32)
-    aligned_loss = clip_infonce_loss(img_emb, txt_emb)
-    shuffled_loss = clip_infonce_loss(img_emb, txt_emb[::-1])
+    img_embs = rng.normal(size=(4, 16))
+    img_embs /= np.linalg.norm(img_embs, axis=1, keepdims=True)
+    txt_embs = img_embs + rng.normal(scale=0.1, size=(4, 16))
+    txt_embs /= np.linalg.norm(txt_embs, axis=1, keepdims=True)
+    sim = img_embs @ txt_embs.T
+    aligned_mean = float(np.mean(np.diag(sim)))
+    off_diag = float(np.mean(sim - np.eye(4) * sim))
     return {
-        "chapter": "ch03_beginner",
-        "aligned_infonce_loss": aligned_loss,
-        "shuffled_infonce_loss": shuffled_loss,
-        "aligned_is_better": aligned_loss < shuffled_loss,
+        "aligned_mean_sim": round(aligned_mean, 4),
+        "off_diag_mean_sim": round(off_diag, 4),
+        "aligned_is_better": aligned_mean > off_diag,
     }
 
 
 if __name__ == "__main__":
-    print_report("Ch03 Beginner - CLIP InfoNCE", run_beginner())
+    print_report("ch03_beginner", run_beginner())

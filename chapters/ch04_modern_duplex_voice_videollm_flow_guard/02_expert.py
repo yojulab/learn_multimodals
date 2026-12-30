@@ -1,156 +1,147 @@
-"""Expert: Duplex VAD/ZCR Barge-in, Video-LLM Token Merge, Rectified Flow, LoRA & CHAIR/IoU Guard."""
+"""Expert demo: Real WAV VAD + Barge-in FSM, Video-LLM token merge, Rectified Flow, Projector LoRA step, CHAIR/IoU & conflict guard."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import sys
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from shared.env_config import print_report, seed_everything
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from shared.env_config import measure_latency, print_report, seed_everything
+from shared.lecture_data import load_caption_asr_eval, load_layout_cells, load_video_keyframes, load_voice_wav, save_output_json
 
 
-def vad_energy_zcr(frame: np.ndarray, rms_thr: float = 0.04, zcr_max: float = 0.45) -> bool:
-    rms = float(np.sqrt(np.mean(frame ** 2)))
-    zcr = float(np.mean(np.abs(np.diff(np.sign(frame))) > 0))
-    return rms > rms_thr and zcr < zcr_max
-
-
-def run_duplex_barge_in_fsm() -> dict[str, Any]:
-    rng = np.random.default_rng(42)
-    t = np.linspace(0, 0.02, 320, endpoint=False, dtype=np.float32)
-    silence = rng.normal(scale=0.005, size=320).astype(np.float32)
-    user_voice = 0.25 * np.sin(2 * np.pi * 220.0 * t)
-    frames = [silence, silence, user_voice, user_voice]
-
-    state = "TTS_SPEAKING"
-    tts_interrupted_at: int | None = None
-    for idx, f in enumerate(frames):
-        if state == "TTS_SPEAKING" and vad_energy_zcr(f):
+def vad_barge_in_fsm(sr: int, samples: np.ndarray, rms_threshold: float = 0.08) -> dict[str, Any]:
+    win = int(0.1 * sr)  # 100ms chunks
+    state = "LISTENING"
+    transitions: list[str] = []
+    speech_chunks = 0
+    for idx, start in enumerate(range(0, len(samples), win)):
+        chunk = samples[start : start + win]
+        rms = float(np.sqrt(np.mean(chunk * chunk))) if len(chunk) else 0.0
+        is_speech = rms > rms_threshold
+        if is_speech:
+            speech_chunks += 1
+        if idx == 10:  # assistant starts speaking around 1.0s
+            state = "ASSISTANT_SPEAKING"
+            transitions.append(f"t={idx/10:.1f}s:ASSISTANT_SPEAKING")
+        if state == "ASSISTANT_SPEAKING" and is_speech:
             state = "USER_SPEAKING_INTERRUPTED"
-            tts_interrupted_at = idx
-            break
-    return {"final_state": state, "tts_interrupted_at_frame": tts_interrupted_at}
+            transitions.append(f"t={idx/10:.1f}s:USER_SPEAKING_INTERRUPTED(rms={rms:.3f})")
+    return {
+        "speech_chunks": speech_chunks,
+        "transitions": transitions,
+        "final_state": state,
+    }
 
 
-def merge_spatiotemporal_tokens(video_tokens: np.ndarray, sim_threshold: float = 0.92) -> tuple[np.ndarray, float]:
-    """Merge temporally redundant adjacent tokens whose cosine similarity exceeds threshold."""
-    kept = [video_tokens[0]]
-    for i in range(1, video_tokens.shape[0]):
-        prev = kept[-1]
-        curr = video_tokens[i]
-        sim = float(np.dot(prev, curr) / ((np.linalg.norm(prev) * np.linalg.norm(curr)) + 1e-12))
-        if sim >= sim_threshold:
-            kept[-1] = 0.5 * (prev + curr)
-        else:
-            kept.append(curr)
-    merged = np.stack(kept, axis=0)
-    reduction = 1.0 - (merged.shape[0] / max(video_tokens.shape[0], 1))
-    return merged, round(reduction, 4)
+def video_token_merge(frames: np.ndarray, detector_events: np.ndarray, sim_thresh: float = 0.95) -> dict[str, Any]:
+    kept_indices = [0]
+    for i in range(1, len(frames)):
+        sim = float(frames[i] @ frames[kept_indices[-1]])
+        if sim < sim_thresh or detector_events[i] != detector_events[kept_indices[-1]]:
+            kept_indices.append(i)
+    return {
+        "original_tokens": int(frames.shape[0]),
+        "merged_tokens": len(kept_indices),
+        "kept_indices": kept_indices,
+        "event_summary": {str(int(k)): int(np.sum(detector_events == k)) for k in np.unique(detector_events)},
+    }
 
 
-def rectified_flow_generate(n_steps: int = 20) -> dict[str, float]:
-    """Straight-path ODE integration dx/dt = v_target(x_t) where ideal v = x1_mean - x0."""
+def rectified_flow_demo(steps: int = 20) -> dict[str, Any]:
     rng = np.random.default_rng(42)
-    x0 = rng.normal(loc=0.0, scale=1.0, size=(64, 4)).astype(np.float32)
-    target_mean = np.array([3.0, -2.0, 1.5, -1.0], dtype=np.float32)
-    dt = 1.0 / n_steps
-    xt = x0.copy()
-    for _ in range(n_steps):
-        # Oracle straight-path velocity toward target mode
-        velocity = target_mean - x0
-        xt = xt + dt * velocity
-    err = float(np.linalg.norm(xt.mean(axis=0) - target_mean))
-    return {"n_steps": n_steps, "final_mean_error": round(err, 6)}
+    x0 = rng.normal(size=(8,))
+    x1 = np.ones((8,)) * 2.0
+    dt = 1.0 / steps
+    x = x0.copy()
+    for _ in range(steps):
+        v = x1 - x0  # straight-line velocity field
+        x = x + dt * v
+    return {"steps": steps, "final_mean_error": round(float(np.mean(np.abs(x - x1))), 8)}
 
 
-def lora_param_efficiency(in_dim: int = 1024, out_dim: int = 4096, rank: int = 16) -> dict[str, Any]:
-    full = in_dim * out_dim
-    lora = rank * (in_dim + out_dim)
+def projector_lora_step(dim: int = 128, rank: int = 2, lr: float = 0.01) -> dict[str, Any]:
+    rng = np.random.default_rng(42)
+    w_frozen = rng.normal(scale=0.1, size=(dim, dim))
+    a = rng.normal(scale=0.05, size=(dim, rank))
+    b = np.zeros((rank, dim))
+    x = rng.normal(size=(4, dim))
+    target = rng.normal(size=(4, dim))
+
+    out_before = x @ (w_frozen + a @ b)
+    loss_before = float(np.mean((out_before - target) ** 2))
+    grad = 2.0 * (out_before - target) / out_before.size
+    grad_b = (x @ a).T @ grad
+    grad_a = x.T @ (grad @ b.T)
+    a -= lr * grad_a
+    b -= lr * grad_b
+    out_after = x @ (w_frozen + a @ b)
+    loss_after = float(np.mean((out_after - target) ** 2))
+
+    frozen_params = w_frozen.size
+    trainable_params = a.size + b.size
     return {
-        "full_params": full,
-        "lora_params": lora,
-        "trainable_ratio_pct": round(100.0 * lora / full, 4),
+        "trainable_ratio_pct": round(100.0 * trainable_params / (frozen_params + trainable_params), 4),
+        "loss_before": round(loss_before, 4),
+        "loss_after": round(loss_after, 4),
     }
 
 
-@dataclass(frozen=True)
-class BBox:
-    x1: float
-    y1: float
-    x2: float
-    y2: float
-
-
-def bbox_iou(a: BBox, b: BBox) -> float:
-    ix1, iy1 = max(a.x1, b.x1), max(a.y1, b.y1)
-    ix2, iy2 = min(a.x2, b.x2), min(a.y2, b.y2)
-    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
-    area_a = max(0.0, a.x2 - a.x1) * max(0.0, a.y2 - a.y1)
-    area_b = max(0.0, b.x2 - b.x1) * max(0.0, b.y2 - b.y1)
-    union = area_a + area_b - inter
-    return round(inter / union if union > 1e-12 else 0.0, 4)
-
-
-def chair_and_conflict_guard(
-    mentioned_objects: list[str],
-    gt_objects: set[str],
-    ocr_color: str,
-    visual_color: str,
-) -> dict[str, Any]:
-    hallucinated = [o for o in mentioned_objects if o not in gt_objects]
-    chair_i = len(hallucinated) / max(len(mentioned_objects), 1)
-    chair_s = 1.0 if hallucinated else 0.0
-    modality_conflict = ocr_color.lower() != visual_color.lower()
-    return {
-        "hallucinated_objects": hallucinated,
-        "chair_i": round(chair_i, 4),
-        "chair_s": chair_s,
-        "modality_conflict_detected": modality_conflict,
-        "guardrail_action": "abstain_or_flag" if (hallucinated or modality_conflict) else "pass",
-    }
+def bbox_iou(a: list[int], b: list[int]) -> float:
+    x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+    x2, y2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0, x2 - x1) * max(0, y2 - y1)
+    area_a = max(0, a[2] - a[0]) * max(0, a[3] - a[1])
+    area_b = max(0, b[2] - b[0]) * max(0, b[3] - b[1])
+    return round(inter / max(area_a + area_b - inter, 1e-9), 4)
 
 
 def run_expert() -> dict[str, Any]:
     seed_everything(42)
-    rng = np.random.default_rng(42)
+    sr, wav_samples = load_voice_wav()
+    frames, det_events = load_video_keyframes()
+    eval_data = load_caption_asr_eval()
+    layout = load_layout_cells()
 
-    duplex = run_duplex_barge_in_fsm()
+    with measure_latency("ch04_multimodal_guard") as timer:
+        barge_in = vad_barge_in_fsm(sr, wav_samples)
+        vid_merge = video_token_merge(frames, det_events)
+        rf = rectified_flow_demo()
+        lora = projector_lora_step()
+        iou = bbox_iou(layout["ground_truth_bbox_p01_gauge"], layout["predicted_bbox_p01_gauge"])
 
-    # Video-LLM token merging: 10 tokens with repeated scene blocks
-    a = rng.normal(size=(16,)).astype(np.float32)
-    b = rng.normal(size=(16,)).astype(np.float32)
-    vid_toks = np.stack([
-        a, a + 0.02 * rng.normal(size=(16,)), a,
-        b, b + 0.02 * rng.normal(size=(16,)), b,
-        a, a, b, b,
-    ], axis=0).astype(np.float32)
-    merged, reduction = merge_spatiotemporal_tokens(vid_toks, sim_threshold=0.92)
+        gt_objs = set(eval_data["scene_objects_gt"])
+        pred_objs = set(eval_data["caption_objects_pred"])
+        hallucinated = sorted(pred_objs - gt_objs)
+        chair_i = round(len(hallucinated) / max(len(pred_objs), 1), 4)
+        conflict = eval_data["ocr_text_value"] != eval_data["vlm_caption_value"]
 
-    flow = rectified_flow_generate(n_steps=20)
-    lora = lora_param_efficiency(1024, 4096, rank=16)
-    iou = bbox_iou(BBox(0.1, 0.1, 0.6, 0.6), BBox(0.2, 0.2, 0.7, 0.7))
-    guard = chair_and_conflict_guard(
-        mentioned_objects=["chart", "table", "unicorn"],
-        gt_objects={"chart", "table", "bar"},
-        ocr_color="red",
-        visual_color="blue",
-    )
-
-    return {
-        "chapter": "ch04_expert",
-        "duplex_barge_in": duplex,
-        "video_token_merge": {
-            "original_tokens": int(vid_toks.shape[0]),
-            "merged_tokens": int(merged.shape[0]),
-            "compression_ratio": reduction,
-        },
-        "rectified_flow": flow,
+    result = {
+        "duplex_barge_in": barge_in,
+        "video_token_merge": vid_merge,
+        "rectified_flow": rf,
         "projector_lora": lora,
         "grounding_iou": iou,
-        "hallucination_guard": guard,
+        "hallucination_guard": {
+            "chair_i": chair_i,
+            "hallucinated_objects": hallucinated,
+            "ocr_value": eval_data["ocr_text_value"],
+            "vlm_value": eval_data["vlm_caption_value"],
+            "modality_conflict_detected": conflict,
+            "guardrail_action": "abstain_or_flag" if conflict or chair_i > 0.2 else "allow",
+        },
+        "elapsed_ms": timer["ms"],
     }
+    out_path = save_output_json("ch04_multimodal_guard.json", result)
+    result["output_file"] = str(out_path.relative_to(_REPO_ROOT))
+    return result
 
 
 if __name__ == "__main__":
-    print_report("Ch04 Expert - Duplex, Video-LLM, Flow & Guardrails", run_expert())
+    print_report("ch04_expert", run_expert())

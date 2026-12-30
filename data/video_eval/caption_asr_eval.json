@@ -1,0 +1,22 @@
+{
+  "asr_reference": "압력 밸브 p01 수치가 85 바 초과 경고를 보입니다",
+  "asr_hypothesis": "압력 밸브 p01 수치가 80 바 초과 경고를 보입니다",
+  "caption_reference": "붉은 바늘의 압력 게이지가 고압 구간을 가리키고 있으며 P-01 상태는 NO 입니다",
+  "caption_hypothesis": "붉은 바늘의 압력 게이지가 고압 구간을 가리키고 있으며 옆에는 헬리콥터와 강아지가 보입니다",
+  "scene_objects_gt": [
+    "gauge",
+    "needle",
+    "bar_chart",
+    "table",
+    "warning_label"
+  ],
+  "caption_objects_pred": [
+    "gauge",
+    "needle",
+    "warning_label",
+    "helicopter",
+    "dog"
+  ],
+  "ocr_text_value": "85 bar (NO)",
+  "vlm_caption_value": "42 bar (OK)"
+}

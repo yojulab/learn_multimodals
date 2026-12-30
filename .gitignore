@@ -10,3 +10,6 @@ dist/
 build/
 *.egg-info/
 .DS_Store
+
+# Lecture runtime outputs (keep committed data/ assets tracked)
+data/outputs/

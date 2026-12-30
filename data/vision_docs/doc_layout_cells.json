@@ -1,0 +1,102 @@
+{
+  "image": "gauge_and_chart_table.png",
+  "size": [
+    640,
+    320
+  ],
+  "table_rows": [
+    {
+      "row": 0,
+      "cols": [
+        "UNIT",
+        "VAL",
+        "OK"
+      ],
+      "bbox": [
+        436,
+        16,
+        624,
+        52
+      ]
+    },
+    {
+      "row": 1,
+      "cols": [
+        "P-01",
+        "85 bar",
+        "NO"
+      ],
+      "bbox": [
+        436,
+        66,
+        624,
+        102
+      ]
+    },
+    {
+      "row": 2,
+      "cols": [
+        "P-02",
+        "42 bar",
+        "YES"
+      ],
+      "bbox": [
+        436,
+        114,
+        624,
+        150
+      ]
+    },
+    {
+      "row": 3,
+      "cols": [
+        "P-03",
+        "58 bar",
+        "YES"
+      ],
+      "bbox": [
+        436,
+        162,
+        624,
+        198
+      ]
+    },
+    {
+      "row": 4,
+      "cols": [
+        "P-04",
+        "63 bar",
+        "YES"
+      ],
+      "bbox": [
+        436,
+        210,
+        624,
+        246
+      ]
+    }
+  ],
+  "ocr_naive_stream": [
+    "UNIT",
+    "P-01",
+    "P-02",
+    "VAL",
+    "85 bar",
+    "42 bar",
+    "OK",
+    "NO",
+    "YES"
+  ],
+  "ground_truth_bbox_p01_gauge": [
+    36,
+    60,
+    180,
+    204
+  ],
+  "predicted_bbox_p01_gauge": [
+    48,
+    72,
+    188,
+    210
+  ]
+}
